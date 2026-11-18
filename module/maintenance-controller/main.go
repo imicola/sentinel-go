@@ -27,6 +27,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
@@ -43,8 +44,15 @@ func main() {
 		contextName = fs.String(
 			"context", "", "context 名（local 模式必填）",
 		)
+		maxConcurrentReconciles = fs.Int(
+			"max-concurrent-reconciles", 1, "最大并发 Reconcile 数（默认 1）",
+		)
 	)
 	fs.Parse(os.Args[1:])
+	if *maxConcurrentReconciles < 1 {
+		fmt.Fprintln(os.Stderr, "错误: --max-concurrent-reconciles 必须大于等于 1")
+		os.Exit(1)
+	}
 	ctrl.SetLogger(zap.New(zap.UseDevMode(true)))
 
 	restCfg, err := loadRuntimeConfig(
@@ -76,6 +84,7 @@ func main() {
 	}
 	err = builder.ControllerManagedBy(mgr).
 		For(&MaintenancePlan{}).
+		WithOptions(controller.Options{MaxConcurrentReconciles: *maxConcurrentReconciles}).
 		Complete(&MaintenancePlanReconciler{Client: mgr.GetClient(), Evictor: NewAPIEvictor(clientset)})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "注册控制器失败:", err)
