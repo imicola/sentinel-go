@@ -42,9 +42,43 @@ func (r *MaintenancePlanReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, fmt.Errorf("重读申请: %w", err)
 	}
 
+	// TODO(step-3)：补全 W49 切片 ① 阶段路由：
+	//  1. 终态短路：若 plan.Status.Phase == PhaseCompleted，直接返回 ctrl.Result{}, nil（不再读/写 Node）。
+	//  2. ReadFacts 之后，以下任一条件成立时进入 r.reconcileReturnStage(ctx, l, &plan, facts)：
+	//     - plan.Status.UncordonIntent != nil（已落盘归还意图，优先续接）；
+	//     - plan.Spec.MaintenanceCompleted && (plan.Status.Phase == PhaseWorkloadEvacuated ||
+	//       (plan.Status.Phase == PhaseCordoned && !plan.Spec.AllowEviction) ||
+	//       (plan.Status.Phase == PhaseBlocked && plan.Status.Reason == "node-not-ready" &&
+	//       plan.Status.CordonIntent != nil))（方案 A：疏散完成态、仅 cordon 态收到管理员完成确认，
+	//       或归还阶段等节点 Ready 时写下的临时阻塞态）。
+	//  3. 提前置 maintenanceCompleted=true 的保护：
+	//     - 未 cordon 前（Decide 中）不得触发 ActionCordon → Blocked / maintenance-completed-before-cordon；
+	//     - Cordoned 且 allowEviction=true 时提前置 maintenanceCompleted=true（reconcileCordonStage 进入 startDrain 前）
+	//       不得开始疏散也不得提前归还 → Blocked / maintenance-completed-before-evacuation；
+	//     - Draining/WaitingForReplacement 途中改 spec 会自然落入 DecideDrain 门 1（plan-spec-changed）。
+
+	if plan.Status.Phase == PhaseCompleted {
+		l.Info("申请已完成，本轮无事可做", "request", req.NamespacedName)
+		return ctrl.Result{}, nil
+	}
+
 	facts, err := ReadFacts(ctx, r.Client, plan.DeepCopy())
 	if err != nil {
 		return ctrl.Result{}, err // 读取失败是错误——不用零值冒充观察，更不报完成
+	}
+
+	// 归还阶段自己写下的临时阻塞（Blocked/node-not-ready）必须能认回：
+	// CordonIntent != nil 限定为"已 cordon、等节点 Ready"，cordon 前的 node-not-ready
+	// 没有 CordonIntent，仍留在 cordon 阶段。
+	if plan.Status.UncordonIntent != nil ||
+		plan.Spec.MaintenanceCompleted &&
+			(plan.Status.Phase == PhaseWorkloadEvacuated ||
+				(plan.Status.Phase == PhaseCordoned &&
+					!plan.Spec.AllowEviction) ||
+				(plan.Status.Phase == PhaseBlocked &&
+					plan.Status.Reason == "node-not-ready" &&
+					plan.Status.CordonIntent != nil)) {
+		return r.reconcileReturnStage(ctx, l, &plan, facts)
 	}
 
 	if plan.Status.EvictionProgress == nil {
@@ -65,7 +99,12 @@ func (r *MaintenancePlanReconciler) now() time.Time {
 // cordon 归属本申请且申请显式 allowEviction 时，先保存疏散进度再进入下一阶段。
 func (r *MaintenancePlanReconciler) reconcileCordonStage(ctx context.Context, l logr.Logger, plan *MaintenancePlan, f Facts) (ctrl.Result, error) {
 	d := Decide(plan, f)
-
+	if d.Action == ActionNone &&
+		d.Phase == PhaseCordoned &&
+		plan.Spec.AllowEviction &&
+		plan.Spec.MaintenanceCompleted {
+		d = Decision{Action: ActionHold, Phase: PhaseBlocked, Reason: "maintenance-completed-before-evacuation"}
+	}
 	if d.Action == ActionCordon {
 		// 先保存受限意图，再重读复核，再提交——失败不报成功。
 		if plan.Status.CordonIntent == nil || plan.Status.CordonIntent.NodeUID != f.NodeUID {
@@ -334,6 +373,74 @@ func (r *MaintenancePlanReconciler) evictOne(ctx context.Context, l logr.Logger,
 		before,
 		ctrl.Result{RequeueAfter: requeueAfter},
 	)
+}
+
+// reconcileReturnStage：W49 切片 ① 受控自动归还编排。
+//
+// TODO(step-3)：对照 reconcileCordonStage 与 reconcileDrainStage 实现以下闭环：
+//  1. 先保留写前快照 before := copyStatus(plan.Status)，再调 d := DecideReturn(plan, f)。
+//  2. 若 d.Action == ActionUncordon：
+//     a) 先存归还意图（若 UncordonIntent 为空或 NodeUID 不符）：写入
+//     plan.Status.UncordonIntent = &UncordonIntent{NodeUID: f.NodeUID}、
+//     Phase = PhaseReturning、Reason = "uncordon-intent-recorded"、ObservedGeneration = plan.Generation，
+//     调 r.Status().Update（409 冲突 → ctrl.Result{Requeue: true}, nil），随后刷新 before = copyStatus(plan.Status)；
+//     b) 现读 Node（r.Get）并用 uncordonStillAuthorized(plan, f, &node) 复核，不通过则返回 Requeue: true（本轮不写 Node）；
+//     c) 调 ApplyUncordon(ctx, r.Client, &node)（409 冲突 → ctrl.Result{Requeue: true}, nil）；
+//     d) 推进 d.Phase = PhaseCompleted, d.Reason = "node-uncordoned", d.Requeue = false。
+//  3. 将 d.Phase、d.Reason、plan.Generation 写回 plan.Status（保留 CordonIntent/UncordonIntent/EvictionProgress），
+//     仅在 !statusEqual(before, plan.Status) 时调 r.Status().Update（409 → Requeue: true）。
+//  4. 若 d.Requeue 为真返回 ctrl.Result{RequeueAfter: requeueAfter}, nil，否则返回 ctrl.Result{}, nil。
+func (r *MaintenancePlanReconciler) reconcileReturnStage(ctx context.Context, l logr.Logger, plan *MaintenancePlan, f Facts) (ctrl.Result, error) {
+	before := copyStatus(plan.Status)
+	d := DecideReturn(plan, f)
+	if d.Action == ActionUncordon {
+		if plan.Status.UncordonIntent == nil || plan.Status.UncordonIntent.NodeUID != f.NodeUID {
+			plan.Status.UncordonIntent = &UncordonIntent{NodeUID: f.NodeUID}
+			plan.Status.Phase = PhaseReturning
+			plan.Status.Reason = "uncordon-intent-recorded"
+			plan.Status.ObservedGeneration = plan.Generation
+			if err := r.Status().Update(ctx, plan); err != nil {
+				if errors.IsConflict(err) {
+					return ctrl.Result{Requeue: true}, nil
+				}
+				return ctrl.Result{}, fmt.Errorf("更新 status.UncordonIntent: %w", err)
+			}
+			before = copyStatus(plan.Status)
+		}
+		var node corev1.Node
+		if err := r.Get(ctx, client.ObjectKey{Name: plan.Spec.NodeName}, &node); err != nil {
+			return ctrl.Result{}, fmt.Errorf("重读 Node: %w", err)
+		}
+		if !uncordonStillAuthorized(plan, f, &node) {
+			l.Info("重读后前置变化，本轮不提交", "node", plan.Spec.NodeName)
+			return ctrl.Result{Requeue: true}, nil
+		}
+		if err := ApplyUncordon(ctx, r.Client, &node); err != nil {
+			if errors.IsConflict(err) {
+				return ctrl.Result{Requeue: true}, nil
+			}
+			return ctrl.Result{}, fmt.Errorf("ApplyUncordon: %w", err)
+		}
+		d.Phase = PhaseCompleted
+		d.Reason = "node-uncordoned"
+		d.Requeue = false
+	}
+
+	plan.Status.Phase = d.Phase
+	plan.Status.Reason = d.Reason
+	plan.Status.ObservedGeneration = plan.Generation
+	if !statusEqual(before, plan.Status) {
+		if err := r.Status().Update(ctx, plan); err != nil {
+			if errors.IsConflict(err) {
+				return ctrl.Result{Requeue: true}, nil
+			}
+			return ctrl.Result{}, fmt.Errorf("更新 status: %w", err)
+		}
+	}
+	if d.Requeue {
+		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	}
+	return ctrl.Result{}, nil
 }
 
 // writeDrainStatus：统一的"无变化不写"落库。

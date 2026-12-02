@@ -51,12 +51,16 @@ spec:
                   format: int64
                   minimum: 1
                   description: 整轮疏散固定截止秒数；未填由程序取教学示例 600
+                maintenanceCompleted:
+                  type: boolean
+                  default: false
+                  description: 管理员显式维护完成确认；缺省 false——到达 Cordoned 或 WorkloadEvacuated 后由管理员设为 true 才允许受控自动归还调度
             status:
               type: object
               properties:
                 phase:
                   type: string
-                  enum: [Pending, Blocked, Cordoned, Draining, WaitingForReplacement, WorkloadEvacuated]
+                  enum: [Pending, Blocked, Cordoned, Draining, WaitingForReplacement, WorkloadEvacuated, Returning, Completed]
                 reason:
                   type: string
                 observedGeneration:
@@ -65,6 +69,12 @@ spec:
                 cordonIntent:
                   type: object
                   description: 受限意图——执行 cordon 前记下的目标身份
+                  properties:
+                    nodeUID:
+                      type: string
+                uncordonIntent:
+                  type: object
+                  description: 归还意图——执行 uncordon 前记下的目标节点身份，用于区分崩溃自愈与外部篡改
                   properties:
                     nodeUID:
                       type: string

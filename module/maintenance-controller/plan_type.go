@@ -52,12 +52,16 @@ type MaintenancePlanSpec struct {
 	// DrainTimeoutSeconds：整轮疏散截止（正整数秒）。从 drain 开始时刻起算，
 	// 固定不变；进程重启不重置。
 	DrainTimeoutSeconds *int64 `json:"drainTimeoutSeconds,omitempty"`
+	// MaintenanceCompleted：管理员显式维护完成确认。缺省 false——旧申请在
+	// Cordoned 或 WorkloadEvacuated 后保持不动，只有管理员显式设为 true 才允许受控归还调度。
+	MaintenanceCompleted bool `json:"maintenanceCompleted,omitempty"`
 }
 
 // Phase：进展。W43 终点 Cordoned；W44 教学状态续接：
 // Draining（驱逐进行/在途）→ WaitingForReplacement（旧身份已消失，等替代 Ready）
-// → WorkloadEvacuated（仅指受支持业务范围完成疏散，不表示节点可关机或维护完成）。
-// 后三个是本项目的教学状态，不是原生 Kubernetes 状态。
+// → WorkloadEvacuated（仅指受支持业务范围完成疏散，不表示节点可关机或维护完成）；
+// W49 切片 ① 续接：Returning（已记录归还意图，执行受控 uncordon）→ Completed（已安全归还调度）。
+// 后五个是本项目的教学状态，不是原生 Kubernetes 状态。
 type Phase string
 
 const (
@@ -68,10 +72,19 @@ const (
 	PhaseDraining              Phase = "Draining"
 	PhaseWaitingForReplacement Phase = "WaitingForReplacement"
 	PhaseWorkloadEvacuated     Phase = "WorkloadEvacuated"
+
+	PhaseReturning Phase = "Returning"
+	PhaseCompleted Phase = "Completed"
 )
 
 // CordonIntent：受限意图——执行 cordon 前记下的"我观察到的目标身份"。
 type CordonIntent struct {
+	NodeUID string `json:"nodeUID,omitempty"`
+}
+
+// UncordonIntent：归还意图——执行 uncordon 前记下的目标节点身份，
+// 用于在“解封成功但写 Completed 前崩溃”时安全区分自愈与外部篡改。
+type UncordonIntent struct {
 	NodeUID string `json:"nodeUID,omitempty"`
 }
 
@@ -100,6 +113,7 @@ type MaintenancePlanStatus struct {
 	Reason             string            `json:"reason,omitempty"`
 	ObservedGeneration int64             `json:"observedGeneration,omitempty"`
 	CordonIntent       *CordonIntent     `json:"cordonIntent,omitempty"`
+	UncordonIntent     *UncordonIntent   `json:"uncordonIntent,omitempty"`
 	EvictionProgress   *EvictionProgress `json:"evictionProgress,omitempty"`
 }
 
@@ -152,6 +166,10 @@ func (in *MaintenancePlan) DeepCopyInto(out *MaintenancePlan) {
 	if in.Status.CordonIntent != nil {
 		ci := *in.Status.CordonIntent
 		out.Status.CordonIntent = &ci
+	}
+	if in.Status.UncordonIntent != nil {
+		ui := *in.Status.UncordonIntent
+		out.Status.UncordonIntent = &ui
 	}
 	if in.Status.EvictionProgress != nil {
 		out.Status.EvictionProgress = in.Status.EvictionProgress.DeepCopy()

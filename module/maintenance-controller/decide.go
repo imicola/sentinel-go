@@ -21,6 +21,8 @@ const (
 	ActionCordon Action = "cordon"
 	// ActionEvict：W44——本轮至多一次的 UID 绑定驱逐请求。
 	ActionEvict Action = "evict"
+	// ActionUncordon：W49 切片 ①——同一次 Node Update 原子解封并清理所有权标记。
+	ActionUncordon Action = "uncordon"
 )
 
 // Decision：W43 判断输出。
@@ -54,6 +56,10 @@ func Decide(plan *MaintenancePlan, f Facts) Decision {
 	}
 	if f.PdbMatched && f.PdbBudget <= 0 {
 		return Decision{Action: ActionHold, Phase: PhaseBlocked, Reason: "pdb-budget-zero", Requeue: true}
+	}
+	// 提前确认“维护完成”不能当作跳过 cordon 的许可；未 cordon 前只交人工。
+	if plan.Spec.MaintenanceCompleted {
+		return Decision{Action: ActionHold, Phase: PhaseBlocked, Reason: "maintenance-completed-before-cordon"}
 	}
 	return Decision{Action: ActionCordon, Phase: PhasePending, Reason: "preflight-clear", Requeue: true}
 }
@@ -355,7 +361,88 @@ func submissionStillAuthorized(f Facts, node *corev1.Node) bool {
 		node.Annotations[MarkerAnnotation] == f.MarkerPlanUID
 }
 
-// statusEqual：无变化不写的判据（含意图与疏散进度）。
+// isNodeReady：读取现读 Node 的 Ready 条件（供提交前现读复核复用）。
+func isNodeReady(node *corev1.Node) bool {
+	for i := range node.Status.Conditions {
+		if node.Status.Conditions[i].Type == corev1.NodeReady {
+			return node.Status.Conditions[i].Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+// DecideReturn：W49 切片 ① 受控自动归还裁决（纯函数）。
+//
+// TODO(step-1)：按下面 6 道门次序实现归还裁决（实现前 uncordon_test.go 是红的）：
+//  0. 终态幂等：若 plan.Status.Phase == PhaseCompleted → ActionNone / PhaseCompleted
+//     （保留已有 Reason，若为空用 "node-uncordoned"），不重排队。
+//  1. Node UID 身份核验：若 plan.Status.CordonIntent == nil ||
+//     plan.Status.CordonIntent.NodeUID == "" || plan.Status.CordonIntent.NodeUID != f.NodeUID
+//     （或已存 UncordonIntent 但其 NodeUID != f.NodeUID）
+//     → ActionHold / PhaseBlocked / Reason: "target-uid-changed"（交人工，不重排队）。
+//  2. 崩溃续接幂等收敛（先于归属/Ready 门）：
+//     若 plan.Status.UncordonIntent != nil && plan.Status.UncordonIntent.NodeUID == f.NodeUID &&
+//     !f.NodeUnschedulable && f.MarkerPlanUID == ""
+//     → ActionNone / PhaseCompleted / Reason: "uncordon-already-applied"（不重复写 Node）。
+//  3. 他人标记与所有权核验：
+//     - 若 f.MarkerPlanUID != "" && f.MarkerPlanUID != string(plan.UID)
+//     → ActionHold / PhaseBlocked / Reason: "foreign-marker"；
+//     - 若 !f.NodeUnschedulable || f.MarkerPlanUID != string(plan.UID)
+//     → ActionHold / PhaseBlocked / Reason: "cordon-ownership-lost"。
+//  4. 节点就绪核验：
+//     - 若 !f.NodeReady → ActionHold / PhaseBlocked / Reason: "node-not-ready" / Requeue: true。
+//  5. 前置全清：
+//     → ActionUncordon / PhaseReturning / Reason: "return-preflight-clear" / Requeue: true。
+func DecideReturn(plan *MaintenancePlan, f Facts) Decision {
+	if plan.Status.Phase == PhaseCompleted {
+		reason := plan.Status.Reason
+		if reason == "" {
+			reason = "node-uncordoned"
+		}
+		return Decision{Action: ActionNone, Phase: PhaseCompleted, Reason: reason}
+	}
+	if plan.Status.CordonIntent == nil ||
+		plan.Status.CordonIntent.NodeUID == "" ||
+		plan.Status.CordonIntent.NodeUID != f.NodeUID ||
+		(plan.Status.UncordonIntent != nil && plan.Status.UncordonIntent.NodeUID != f.NodeUID) {
+		return Decision{Action: ActionHold, Phase: PhaseBlocked, Reason: "target-uid-changed"}
+	}
+	if plan.Status.UncordonIntent != nil &&
+		plan.Status.UncordonIntent.NodeUID == f.NodeUID &&
+		!f.NodeUnschedulable && f.MarkerPlanUID == "" {
+		return Decision{Action: ActionNone, Phase: PhaseCompleted, Reason: "uncordon-already-applied"}
+	}
+	if f.MarkerPlanUID != "" && f.MarkerPlanUID != string(plan.UID) {
+		return Decision{Action: ActionHold, Phase: PhaseBlocked, Reason: "foreign-marker"}
+	}
+	if !f.NodeUnschedulable || f.MarkerPlanUID != string(plan.UID) {
+		return Decision{Action: ActionHold, Phase: PhaseBlocked, Reason: "cordon-ownership-lost"}
+	}
+	if !f.NodeReady {
+		return Decision{Action: ActionHold, Phase: PhaseBlocked, Reason: "node-not-ready", Requeue: true}
+	}
+
+	return Decision{Action: ActionUncordon, Phase: PhaseReturning, Reason: "return-preflight-clear", Requeue: true}
+}
+
+// uncordonStillAuthorized：W49 切片 ① 提交 ApplyUncordon 前的现读 Node 复核。
+// TODO(step-2)：必须同时满足 4 项：
+//  1. string(node.UID) == f.NodeUID
+//  2. isNodeReady(node)
+//  3. node.Spec.Unschedulable
+//  4. node.Annotations[MarkerAnnotation] == string(plan.UID)
+func uncordonStillAuthorized(plan *MaintenancePlan, f Facts, node *corev1.Node) bool {
+	if string(node.UID) == f.NodeUID &&
+		isNodeReady(node) &&
+		node.Spec.Unschedulable &&
+		node.Annotations[MarkerAnnotation] == string(plan.UID) {
+		return true
+	}
+
+	return false
+}
+
+// statusEqual：无变化不写的判据（含意图、归还意图与疏散进度）。
 func statusEqual(a, b MaintenancePlanStatus) bool {
 	aCi, bCi := "", ""
 	if a.CordonIntent != nil {
@@ -364,8 +451,16 @@ func statusEqual(a, b MaintenancePlanStatus) bool {
 	if b.CordonIntent != nil {
 		bCi = b.CordonIntent.NodeUID
 	}
+	aUi, bUi := "", ""
+	if a.UncordonIntent != nil {
+		aUi = a.UncordonIntent.NodeUID
+	}
+	if b.UncordonIntent != nil {
+		bUi = b.UncordonIntent.NodeUID
+	}
 	return a.Phase == b.Phase && a.Reason == b.Reason &&
-		a.ObservedGeneration == b.ObservedGeneration && aCi == bCi &&
+		a.ObservedGeneration == b.ObservedGeneration &&
+		aCi == bCi && aUi == bUi &&
 		progressEqual(a.EvictionProgress, b.EvictionProgress)
 }
 
@@ -392,12 +487,16 @@ func progressEqual(a, b *EvictionProgress) bool {
 		a.NextActionAt.Equal(b.NextActionAt)
 }
 
-// copyStatus：写前快照——进度是指针，先深拷再改，才能做"无变化不写"的比较。
+// copyStatus：写前快照——进度与意图是指针，先深拷再改，才能做"无变化不写"的比较。
 func copyStatus(s MaintenancePlanStatus) MaintenancePlanStatus {
 	out := s
 	if s.CordonIntent != nil {
 		ci := *s.CordonIntent
 		out.CordonIntent = &ci
+	}
+	if s.UncordonIntent != nil {
+		ui := *s.UncordonIntent
+		out.UncordonIntent = &ui
 	}
 	out.EvictionProgress = s.EvictionProgress.DeepCopy()
 	return out

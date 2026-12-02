@@ -22,3 +22,14 @@ func ApplyCordon(ctx context.Context, c client.Client, plan *MaintenancePlan, no
 	node.Spec.Unschedulable = true
 	return c.Update(ctx, node)
 }
+
+// ApplyUncordon：受控自动归还执行面（W49 切片 ①）——在同一次 Node Update 里原子完成
+// 取消不可调度（node.Spec.Unschedulable = false）并删除本申请的 MarkerAnnotation，
+// 绝不拆成两次 Update。node 是提交前现读对象，携带 resourceVersion 乐观锁。
+func ApplyUncordon(ctx context.Context, c client.Client, node *corev1.Node) error {
+	// TODO(step-2)：在同一次 c.Update(ctx, node) 里同时设 node.Spec.Unschedulable = false
+	// 并从 node.Annotations 删除 MarkerAnnotation（注意 node.Annotations 为 nil 时不 panic）。
+	delete(node.Annotations, MarkerAnnotation)
+	node.Spec.Unschedulable = false
+	return c.Update(ctx, node)
+}
