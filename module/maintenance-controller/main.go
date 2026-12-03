@@ -47,6 +47,18 @@ func main() {
 		maxConcurrentReconciles = fs.Int(
 			"max-concurrent-reconciles", 1, "最大并发 Reconcile 数（默认 1）",
 		)
+		leaderElect = fs.Bool(
+			"leader-elect", false, "是否启用 leader election（默认 false）",
+		)
+		leaderElectionID = fs.String(
+			"leader-election-id", "maintenance-controller-leader.maintenance.studymate.io", "leader election ID（默认 maintenance-controller-leader.maintenance.studymate.io）",
+		)
+		leaderElectionNamespace = fs.String(
+			"leader-election-namespace", "", "leader election namespace（默认空）",
+		)
+		leaderElectionReleaseOnCancel = fs.Bool(
+			"leader-election-release-on-cancel", true, "是否在取消时释放 leader（默认 true）",
+		)
 	)
 	fs.Parse(os.Args[1:])
 	if *maxConcurrentReconciles < 1 {
@@ -63,7 +75,18 @@ func main() {
 		os.Exit(1)
 	}
 	scheme := mustScheme()
-	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{Scheme: scheme})
+	le := leaderElectionConfig{
+		Enabled:         *leaderElect,
+		ID:              *leaderElectionID,
+		Namespace:       *leaderElectionNamespace,
+		ReleaseOnCancel: *leaderElectionReleaseOnCancel,
+	}
+	opts, err := buildManagerOptions(scheme, *mode, le)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "构建 Manager 选项失败:", err)
+		os.Exit(1)
+	}
+	mgr, err := ctrl.NewManager(restCfg, opts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "创建 Manager 失败:", err)
 		os.Exit(1)
@@ -90,11 +113,38 @@ func main() {
 		fmt.Fprintln(os.Stderr, "注册控制器失败:", err)
 		os.Exit(1)
 	}
-	fmt.Println("MaintenancePlan 协调器已启动（Ctrl+C 退出；受控 cordon + 显式许可的疏散）")
+	fmt.Printf("MaintenancePlan 协调器已启动（Ctrl+C 退出；受控 cordon + 显式许可的疏散；leader election 开启:%v）\n", opts.LeaderElection)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		fmt.Fprintln(os.Stderr, "运行失败:", err)
 		os.Exit(1)
 	}
+}
+
+// Lease election
+type leaderElectionConfig struct {
+	Enabled         bool
+	ID              string
+	Namespace       string
+	ReleaseOnCancel bool
+}
+
+// lease election：Manager 选项构建器，按 LeaderElectionConfig 填充 ctrl.Options.LeaderElection*。
+func buildManagerOptions(scheme *runtime.Scheme, mode string, le leaderElectionConfig) (ctrl.Options, error) {
+	opt := ctrl.Options{Scheme: scheme}
+	if !le.Enabled {
+		return opt, nil
+	}
+	if le.ID == "" {
+		return opt, fmt.Errorf("leader election ID 必填")
+	}
+	if le.Namespace == "" && mode == "local" {
+		return opt, fmt.Errorf("leader election namespace 必填（local 模式）")
+	}
+	opt.LeaderElection = true
+	opt.LeaderElectionID = le.ID
+	opt.LeaderElectionNamespace = le.Namespace
+	opt.LeaderElectionReleaseOnCancel = le.ReleaseOnCancel
+	return opt, nil
 }
 
 // loadConfig：与 0016/0021 同一纪律——显式 kubeconfig + 显式 context，拼错报可用名字。

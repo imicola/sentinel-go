@@ -463,7 +463,7 @@ func TestUncordon_CrashAfterNodeUpdateBeforeStatusUpdate(t *testing.T) {
 	r := &MaintenancePlanReconciler{Client: c, Evictor: NewFakeEvictor()}
 	// r1
 	_, err := r.Reconcile(context.Background(), key())
-	
+
 	if !errors.Is(err, crashErr) {
 		t.Fatal(err)
 	}
