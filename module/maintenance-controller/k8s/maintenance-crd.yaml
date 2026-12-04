@@ -55,6 +55,9 @@ spec:
                   type: boolean
                   default: false
                   description: 管理员显式维护完成确认；缺省 false——到达 Cordoned 或 WorkloadEvacuated 后由管理员设为 true 才允许受控自动归还调度
+                poolName:
+                  type: string
+                  description: 所属节点池名称（可选）；非空时启用同池单一版本化 ConfigMap 乐观锁并发预算控制
             status:
               type: object
               properties:
@@ -111,6 +114,9 @@ spec:
         - name: Node
           type: string
           jsonPath: .spec.nodeName
+        - name: Pool
+          type: string
+          jsonPath: .spec.poolName
         - name: Phase
           type: string
           jsonPath: .status.phase

@@ -1,0 +1,12 @@
+# 节点池并发预算示例 ConfigMap（W49 切片 ③）。
+# 治理边界：由集群管理员预先创建并声明 maxConcurrent，控制器仅拥有命名空间级
+# configmaps get/list/watch/update 权限（无 create/delete），负责通过 resourceVersion
+# 乐观锁读写 holders 字段。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: maintenance-pool-budget-pool-a
+  namespace: maintenance-lab
+data:
+  maxConcurrent: "1"
+  holders: "{}"

@@ -5,9 +5,11 @@ package main
 // W43 cordon 阶段与 0021 语义一致；W44 疏散阶段在进度存在后接管，借用 PodEvictor。
 // 两套客户端的分工：controller-runtime Client 管持久对象读写，
 // typed clientset（经 PodEvictor）管这次对 Pod 子资源的 POST。
+// 池预算 CAS 直读走 budgetReader()：生产用 APIReader 绕缓存读最新 RV，测试回退 Client。
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"time"
 
@@ -25,8 +27,9 @@ import (
 // Evictor 由 main 装配注入（真实集群）；测试注入 fakeEvictor。
 type MaintenancePlanReconciler struct {
 	client.Client
-	Evictor PodEvictor
-	Now     func() time.Time
+	Evictor   PodEvictor
+	Now       func() time.Time
+	APIReader client.Reader
 }
 
 // Reconcile：一轮协调。阶段选择只看一个持久事实——疏散进度是否存在。
@@ -104,6 +107,25 @@ func (r *MaintenancePlanReconciler) reconcileCordonStage(ctx context.Context, l 
 		plan.Spec.AllowEviction &&
 		plan.Spec.MaintenanceCompleted {
 		d = Decision{Action: ActionHold, Phase: PhaseBlocked, Reason: "maintenance-completed-before-evacuation"}
+	}
+	// 节点池并发预算：名额是 cordon 的前置。三种"拿不到名额"只改写 d，不提前返回——
+	// 落到函数尾部统一的"无变化不写"落库：先持久化 Blocked，再按 d.Requeue 重排，
+	// 下一轮以新事实重试（ReservePoolSlot 的幂等认领保证不重复占槽）。
+	// 冲突与未知错误本轮什么都没发生，不写状态：冲突立即重读重来，未知错误上抛。
+	if d.Action == ActionCordon && plan.Spec.PoolName != "" {
+		res, err := ReservePoolSlot(ctx, r.budgetReader(), r.Client, plan, r.now())
+		if errors.IsConflict(err) {
+			return ctrl.Result{Requeue: true}, nil
+		}
+		if errors.IsNotFound(err) {
+			d = Decision{Action: ActionNone, Phase: PhaseBlocked, Reason: "pool-budget-not-found", Requeue: true}
+		} else if stderrors.Is(err, ErrInvalidPoolBudgetConfig) {
+			d = Decision{Action: ActionNone, Phase: PhaseBlocked, Reason: "pool-budget-invalid"}
+		} else if err != nil {
+			return ctrl.Result{}, fmt.Errorf("ReservePoolSlot Unknow Err: %w", err)
+		} else if !res.Acquired {
+			d = Decision{Action: ActionNone, Phase: PhaseBlocked, Reason: "pool-budget-exhausted", Requeue: true}
+		}
 	}
 	if d.Action == ActionCordon {
 		// 先保存受限意图，再重读复核，再提交——失败不报成功。
@@ -424,6 +446,15 @@ func (r *MaintenancePlanReconciler) reconcileReturnStage(ctx context.Context, l 
 		d.Phase = PhaseCompleted
 		d.Reason = "node-uncordoned"
 		d.Requeue = false
+	}
+
+	if d.Phase == PhaseCompleted && plan.Spec.PoolName != "" {
+		if err := ReleasePoolSlot(ctx, r.budgetReader(), r.Client, plan.Namespace, plan.Spec.PoolName, string(plan.UID)); err != nil {
+			if errors.IsConflict(err) {
+				return ctrl.Result{Requeue: true}, nil
+			}
+			return ctrl.Result{}, fmt.Errorf("ReleasePoolSlot Unknow Err: %w", err)
+		}
 	}
 
 	plan.Status.Phase = d.Phase

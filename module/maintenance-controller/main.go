@@ -108,7 +108,11 @@ func main() {
 	err = builder.ControllerManagedBy(mgr).
 		For(&MaintenancePlan{}).
 		WithOptions(controller.Options{MaxConcurrentReconciles: *maxConcurrentReconciles}).
-		Complete(&MaintenancePlanReconciler{Client: mgr.GetClient(), Evictor: NewAPIEvictor(clientset)})
+		Complete(&MaintenancePlanReconciler{
+			Client:    mgr.GetClient(),
+			Evictor:   NewAPIEvictor(clientset),
+			APIReader: mgr.GetAPIReader(),
+		})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "注册控制器失败:", err)
 		os.Exit(1)
@@ -210,4 +214,12 @@ func mustScheme() *runtime.Scheme {
 		panic(err)
 	}
 	return scheme
+}
+
+// APIReader helper
+func (r *MaintenancePlanReconciler) budgetReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }

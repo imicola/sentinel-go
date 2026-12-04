@@ -55,6 +55,10 @@ type MaintenancePlanSpec struct {
 	// MaintenanceCompleted：管理员显式维护完成确认。缺省 false——旧申请在
 	// Cordoned 或 WorkloadEvacuated 后保持不动，只有管理员显式设为 true 才允许受控归还调度。
 	MaintenanceCompleted bool `json:"maintenanceCompleted,omitempty"`
+	// PoolName：所属节点池名称（可选）。缺省为空——不启用池级并发预算，完全兼容历史申请；
+	// 非空时，控制器须在 cordon 前通过单一版本化池预算 ConfigMap（resourceVersion 乐观锁）
+	// 申请并发名额，并在安全归还后、写入 Completed 终态前释放名额。
+	PoolName string `json:"poolName,omitempty"`
 }
 
 // Phase：进展。W43 终点 Cordoned；W44 教学状态续接：
