@@ -1,22 +1,30 @@
 # maintenance-controller
 
-一个基于 Go 和 controller-runtime 的受限 Kubernetes 节点维护控制器：读取 MaintenancePlan，预检节点、负载和 PDB，取得本申请的 cordon 所有权，在显式许可下通过 Eviction API 疏散指定 Deployment，并观察替代副本就绪。
+一个基于 Go 与 `controller-runtime` 的 Kubernetes 节点池维护控制器：读取 `MaintenancePlan` 自定义资源，依次完成负载/PDB 预检、节点池并发预算准入、带归属标记的受控 cordon、携带 Pod UID 前置条件的 PDB 感知驱逐、Lease 多副本主备接管，以及管理员确认后的受控自动归还与预算释放。
 
-API Server 负责准入与持久化，kubelet 负责终止 Pod，ReplicaSet 和调度器负责补副本与调度；本控制器负责判断、有限动作和进度报告。
+API Server 负责准入与持久化，kubelet 负责终止 Pod，ReplicaSet 和调度器负责补副本与调度；本控制器负责状态机裁决、有限且幂等的控制动作以及持久进度报告。
 
-## 支持范围
+## 支持范围与边界
 
-当前按单申请、单 worker、单控制器进程/副本运行，支持明确指定的无状态 Deployment。不支持任意负载或有状态/本地数据迁移；未知归属、其他不受支持负载及数据卷等会阻塞，规则见 [decide.go](./decide.go)。
+**当前已实现并验证的能力：**
 
-默认只执行受控 cordon；显式设置 allowEviction=true 才进入疏散。驱逐遵守 PDB，不直接删除业务 Pod 绕过保护。持久进度包含固定截止与动作冷却，重启后重新读取并核对现场。
+- **受控封锁与驱逐**：预检目标节点及负载归属，沿 ReplicaSet 核对所属 Deployment，拦截非托管或带本地数据卷负载；先持久化 `cordonIntent` 并写节点归属标记 `maintenance.studymate.io/cordon-plan-uid` 后执行封锁。显式设置 `spec.allowEviction=true` 才进入驱逐；驱逐请求携带 **Pod UID 前置条件**防止误杀重建副本，遵守 PDB 而不直接删除 Pod，被 PDB 拒绝后将退避冷却时间 `nextActionAt` 写入状态并忽略提前重入，预算恢复后由原申请自动继续疏散。
+- **受控自动归还**：`WorkloadEvacuated` 仅表示受支持业务负载已安全疏散；管理员完成节点维护后通过 `spec.maintenanceCompleted=true` 显式触发归还。控制器先落盘 `status.uncordonIntent`，现读复核 **Node UID、Ready 状态与归属标记**，通过单次 `Node.Update` 原子清除 `Unschedulable` 与归属标记；若解封后写状态前进程崩溃，重入时可凭 `uncordonIntent` 幂等收敛至 `Completed`。
+- **Lease 多副本主备接管**：通过 `controller-runtime` 原生 `LeaderElection`（`coordination.k8s.io/leases`）与 `replicas: 2` + `RollingUpdate`（`maxSurge: 1`、`maxUnavailable: 0`）实现双副本热备。驱逐动作发起前先落盘 `ActivePod` 意图，配合 `LeaderElectionReleaseOnCancel` 与租约过期接管机制，新主接管后基于持久状态安全收敛而不重复驱逐。
+- **节点池并发预算**：支持可选字段 `spec.poolName`（留空保持单节点兼容）。每个节点池对应命名空间内单一版本化 `ConfigMap`（`maintenance-pool-budget-<poolName>`，由管理员预建并声明 `maxConcurrent`），控制器通过 `mgr.GetAPIReader()` 直读 API Server 并以 `metadata.resourceVersion` 乐观锁实现有界 CAS 预留、同 `plan.UID` 幂等认领与释放；归还阶段严格按 **`ApplyUncordon → ReleasePoolSlot → PhaseCompleted`** 顺序执行，防止漏槽。
 
-WorkloadEvacuated 只表示受支持负载满足疏散完成条件，不表示节点维护已完成或可以直接关机。暂未实现自动 uncordon、取消清理、多节点预算、leader election 或 HA；不承诺零中断或生产可用。
+**明确边界（未纳入范围）：**
+
+- 仅支持明确指定的无状态 Deployment，不支持有状态或本地数据迁移；
+- 未实现在途删除 `MaintenancePlan` 时的 Finalizer 清理或僵尸槽位 GC（若维护进行中人为强删 `MaintenancePlan`，需人工核对后清理 `holders`）；
+- 未实现客户端可达性放行门禁（业务侧延迟与假恢复诊断由独立项目 `witness-go` 承载）；
+- 本模块定位为面向本地 kind 多节点集群与离线 `-race` 回归的工程验证实现，不承诺生产级零中断。
 
 ## 环境与连接
 
-需要 Go（版本见 [go.mod](./go.mod)）、kubectl 和已有的隔离 Kubernetes 集群；镜像部署还需要 Docker，下文使用 kind 示例。除构建检查与本地运行外，命令均从 sentinel-go 仓库根目录执行。
+需要 Go（版本见 [go.mod](./go.mod)）、`kubectl` 和已有的隔离 Kubernetes 集群；镜像部署还需要 Docker，下文使用本地 kind 示例。除构建检查与本地运行外，命令均从 `sentinel-go` 仓库根目录执行。
 
-示例使用 kind 集群 work-maintenance、命名空间 maintenance-lab、目标节点 work-maintenance-worker 和业务 Deployment maintenance-sentinel。控制器安装清单不创建集群或业务负载；先准备命名空间、业务镜像、Deployment 和匹配它的 PDB，按实际环境替换名称。
+示例使用 kind 集群 `work-maintenance`、命名空间 `maintenance-lab`、目标节点 `work-maintenance-worker`（及 `work-maintenance-worker2`）与业务 Deployment `maintenance-sentinel`。控制器安装清单不创建集群或业务负载；请先准备命名空间、业务 Deployment 和匹配的 PDB。
 
 每个新 PowerShell 终端设置：
 
@@ -30,66 +38,60 @@ $plan = "maintenance-example"
 $OutputEncoding = [Console]::OutputEncoding
 ~~~
 
-KUBECONFIG 选择连接文件，--context 明确选择上下文。安装 CRD/RBAC 使用安装者权限；运行 Pod 使用专用 ServiceAccount，不挂载管理员 kubeconfig。
+安装 CRD/RBAC 使用管理员权限；集群内控制器 Pod 使用专用 `ServiceAccount`，不挂载管理员 kubeconfig。
 
-## 构建与检查
+## 构建与离线回归
 
-在 module/maintenance-controller 模块目录执行：
+在 `module/maintenance-controller` 模块目录执行：
 
 ~~~powershell
 $env:GOWORK = "off"
 go build -o maintenance-controller.exe .
 gofmt -l .
 go vet ./...
-go test ./...
-go test -race ./...
+go test -race -count=1 ./...
 ~~~
 
-独立模块不依赖上层 go.work；race 需要可用的 C 编译工具链。
+独立模块不依赖上层 `go.work`；`-race` 需要平台可用的 C 编译工具链。测试覆盖预检决策、受控 cordon 与归还状态机（含外部私自解封与解封后崩溃续接红队反例）、Lease 配置与驱逐未写回崩溃主备交接反例，以及基于双协程同步屏障与真实版本化 Tracker 触发 `409 Conflict` 的池并发预算红队反例。
 
-回到仓库根目录构建并导入镜像，标签与部署清单一致：
+回到仓库根目录构建并导入 kind 镜像（标签与 [deployment-controller.yaml](./k8s/deployment-controller.yaml) 一致）：
 
 ~~~powershell
-docker build -f module/maintenance-controller/dockerfile.controller -t maintenance-controller:w45 module/maintenance-controller
-kind load docker-image maintenance-controller:w45 --name work-maintenance
+docker build -f module/maintenance-controller/dockerfile.controller -t maintenance-controller:w49 module/maintenance-controller
+kind load docker-image maintenance-controller:w49 --name work-maintenance
 ~~~
 
-镜像以 UID/GID 65532 运行，[.dockerignore](./.dockerignore) 限制构建输入，不应放入真实凭据。非 kind 集群需自行发布镜像并修改镜像地址和拉取策略。
+镜像以非特权 UID/GID `65532` 运行，[.dockerignore](./.dockerignore) 限制构建上下文，不包含任何凭据。
 
-## 集群内部署
+## 集群内部署与最小权限
 
-启动前核对目标集群、节点 UID/Ready/调度状态、业务 Pod 归属与 PDB，确认没有遗留申请或另一个本地/Pod 控制器。记录原业务副本数与 PDB 配置，供恢复时对照。
-
-当前 [Deployment](./k8s/deployment-controller.yaml) 使用单副本、Recreate 更新策略，要求节点带 maintenance.kind/group=b 标签；示例维护目标在 a 组。控制器应运行在维护目标之外。Recreate 不提供 HA，也不保证手动删 Pod 时没有新旧进程重叠；明确停机使用缩到 0 并等待退出。
-
-先安装 API 和权限，检查现场后再启动：
+先安装 CRD、最小权限 RBAC（以及按需预建池预算 `ConfigMap`），核对现场后再部署双副本控制器：
 
 ~~~powershell
 kubectl --context $ctx apply -f module/maintenance-controller/k8s/maintenance-crd.yaml
 kubectl --context $ctx wait --for=condition=Established crd/maintenanceplans.maintenance.studymate.io --timeout=60s
 kubectl --context $ctx apply -f module/maintenance-controller/k8s/rbac-controller.yaml
-kubectl --context $ctx get nodes -o wide
-kubectl --context $ctx -n $ns get "deployment,pdb,pods,mplan" -o wide
+# 如需启用节点池并发预算，由管理员预先创建池预算 ConfigMap：
+kubectl --context $ctx apply -f module/maintenance-controller/k8s/pool-budget-example.yaml
 
-# 确认现场后执行。replicas=1，再次 apply 也会启动已停止的控制器。
 kubectl --context $ctx apply -f module/maintenance-controller/k8s/deployment-controller.yaml
 kubectl --context $ctx -n $ns rollout status deployment/maintenance-controller --timeout=60s
 kubectl --context $ctx -n $ns get pods -l app=maintenance-controller -o wide
 ~~~
 
---mode in-cluster 选择连接配置，serviceAccountName 指定身份。[RBAC](./k8s/rbac-controller.yaml) 提供缓存所需的跨命名空间读取和 Node update，status update 与 pods/eviction create 限于 maintenance-lab。更换命名空间时同步调整权限与部署配置；can-i 通过不代替实际启动验证。
+权限与部署要点：
 
-也可在本模块目录以前台进程运行，与 Pod 控制器二选一：
+- [k8s/rbac-controller.yaml](./k8s/rbac-controller.yaml) 将跨命名空间读权限与 `nodes` 更新收口在 `ClusterRole`，将 `maintenanceplans/status`（`update`）、`pods/eviction`（`create`）、`coordination.k8s.io/leases`（`get/list/watch/create/update/patch`）、`events`（`create/patch`）与 `configmaps`（仅 `get/list/watch/update`，**无 `create`/`delete`/`patch`**）严格收窄至目标命名空间 `Role`。
+- [k8s/deployment-controller.yaml](./k8s/deployment-controller.yaml) 使用 `replicas: 2`、`RollingUpdate`（`maxSurge: 1`、`maxUnavailable: 0`）并开启 `--leader-elect=true`；控制器通过 `nodeSelector` 调度在维护目标之外的节点组。
+- 也可在本地前台调试运行（与集群内 Pod 控制器二选一；`--mode local` 显式开启 `--leader-elect` 时必须提供 `--leader-election-namespace`）：
 
 ~~~powershell
 go run . --mode local --kubeconfig $env:KUBECONFIG --context $ctx
 ~~~
 
-local 必须同时给 kubeconfig 和 context；in-cluster 拒绝混用这两个参数，配置错误会启动失败。
+## 发起维护与受控归还
 
-## 发起维护
-
-以下示例先关闭驱逐许可，预检通过后仅 cordon。目标节点应确实有受支持业务 Pod；副本健康和 PDB 应允许维护所需的中断。
+以下示例提交一份开启节点池并发预算的维护申请（如需单节点不限池预算，省略 `poolName` 即可）：
 
 ~~~powershell
 @"
@@ -100,108 +102,73 @@ metadata:
   namespace: $ns
 spec:
   nodeName: $node
+  poolName: pool-a
   targetRef:
     namespace: $ns
     name: maintenance-sentinel
   allowEviction: false
   drainTimeoutSeconds: 600
 "@ | kubectl --context $ctx create -f -
-
-# 保存创建时的身份，用于归还核对；跨终端时也应保留。
-$planUid = kubectl --context $ctx -n $ns get mplan $plan -o jsonpath='{.metadata.uid}'
-kubectl --context $ctx -n $ns get mplan $plan -o yaml
 ~~~
 
-drainTimeoutSeconds 是进入疏散阶段后的整轮固定时间窗，600 秒只是示例。到达 Cordoned 后重新核对申请所有权、Pod 归属和预算，再按维护决定开放许可：
+到达 `Cordoned` 后核对节点标记、预算 `ConfigMap`（`holders`）与业务 PDB，再开放驱逐许可：
 
 ~~~powershell
-kubectl --context $ctx get node $node -o yaml
-kubectl --context $ctx -n $ns get pdb
-kubectl --context $ctx -n $ns get pods -l app=maintenance-sentinel -o wide
-
-# 确认允许执行后才提交。
 kubectl --context $ctx -n $ns patch mplan $plan --type merge -p '{"spec":{"allowEviction":true}}'
 ~~~
 
-进度开始后变更申请意图或目标对象身份会阻塞交人工处理。删除申请不撤销已发生的 cordon 或驱逐。
+待状态收敛至 `WorkloadEvacuated` 且管理员完成节点维护后，显式确认归还：
 
-## 观察与排障
+~~~powershell
+kubectl --context $ctx -n $ns patch mplan $plan --type merge -p '{"spec":{"maintenanceCompleted":true}}'
+kubectl --context $ctx -n $ns get mplan $plan -o yaml
+~~~
+
+控制器核验 `Node UID`、`Ready` 与归属标记无误后，原子解封清标、释放节点池预算槽位并收敛至 `Completed/node-uncordoned`；若同池存在排队中的其他 `MaintenancePlan`，将在重排后自动接管空出的预算槽位。
+
+## 观察与常见 reason 排障
 
 ~~~powershell
 kubectl --context $ctx -n $ns get mplan $plan -o yaml
-kubectl --context $ctx -n $ns get pods -l app=maintenance-sentinel -o wide
-kubectl --context $ctx -n $ns get pdb maintenance-pdb
-kubectl --context $ctx -n $ns logs deployment/maintenance-controller --timestamps --tail=100
+kubectl --context $ctx -n $ns get cm maintenance-pool-budget-pool-a -o yaml
+kubectl --context $ctx -n $ns get lease -o wide
+kubectl --context $ctx -n $ns logs -l app=maintenance-controller --timestamps --tail=100
 ~~~
-
-nextActionAt 是新驱逐动作的最早允许时刻，deadline 是整轮固定截止。事件可提前唤醒协调，但不能绕过冷却；到期后仍须重读现场。完成观察不受动作冷却阻挡。
-
-区分请求发出、API 受理、旧 UID 消失和替代副本 Ready。activePod 在调用前保存，单独存在不证明受理；deletionTimestamp 表示已进入删除流程，其时间可包含优雅退出宽限期，不是精确终止开始时间。请求次数不能由协调次数或 status 更新次数推断。
 
 | reason / 现象 | 检查与处理 |
 | --- | --- |
-| pdb-budget-zero | 预检读到预算为 0，尚未发出驱逐请求。查 disruptionsAllowed、业务副本 Ready 和保护要求。 |
-| pdb-budget-exhausted | 请求已被识别为 PDB 拒绝。对照调用日志、当前预算与 nextActionAt；冷却未到期等待，到期后重新判断，不保证成功。普通 429 不一定来自 PDB。 |
-| old-pod-terminating / replacement-not-ready | 查旧 Pod UID、终止状态和替代副本就绪情况；正常推进时等待，不靠重启“修复”。 |
-| eviction-forbidden | 查专用身份对目标命名空间 pods/eviction 的 create 权限，修复权限后再处理。 |
-| foreign-marker / cordon-ownership-lost | 对照节点标记与申请 UID，协调所有权，不覆盖别人的标记或直接解封。 |
-| drain-timeout-exceeded | 已过固定截止。核对现场后决定放弃或归还，不通过重启刷新时间窗。 |
+| `pool-budget-exhausted` | 同池正在维护的计划数已达 `maxConcurrent`，当前申请保持阻塞且未 cordon 节点，等待其他计划归还释槽后自动接管。 |
+| `pool-budget-invalid` / `pool-budget-conflict` | 检查目标命名空间 `maintenance-pool-budget-<poolName>` 是否存在、`maxConcurrent` 是否为正整数、`holders` JSON 是否有效，或是否持续遇到 CAS 写冲突。 |
+| `pdb-budget-zero` / `pdb-budget-exhausted` | 核对业务副本 Ready 数与 PDB `disruptionsAllowed`；冷却 `nextActionAt` 未到期时忽略提前重入，到期后自动重读现场再判定。 |
+| `old-pod-terminating` / `replacement-not-ready` | 旧 Pod 处于终止宽限期或替代副本尚未在异节点 Ready；正常等待收敛，无需重启控制器。 |
+| `node-not-ready` / `foreign-marker` / `cordon-ownership-lost` | 归还前节点未 Ready 会保持阻塞等待；若节点 UID 或归属标记被外部篡改则停机交人工核对，绝不盲目解封。 |
+| `drain-timeout-exceeded` | 已超过固定时间窗 `deadline`，重启不会刷新截止时间；核对现场后由人工决定放弃或归还。 |
 
-PDB 配置变更后，确认 status.observedGeneration 追上 metadata.generation，再判断预算。预算仍为 0 时先检查副本健康与保护要求，不为让申请通过而直接降低保护。
+## 实测基线与清理
 
-日志查询需要存在可读取的控制器 Pod。停止前保存日志；缩到 0 后查看已保存文件，不为查询历史日志启动控制器。当前源码部分拒绝分支仍写“本轮不请求”，实际位于调用返回后，应结合 reason 和代码位置判读。
+2026-12-01 至 2026-12-03 已在本地 Windows `kind` 多节点集群（`work-maintenance`，Kubernetes v1.36.4）完成四组实测验证并恢复基线：
 
-## 停止与人工归还
+1. **受控自动归还**：`cordon → evict → WorkloadEvacuated → maintenanceCompleted=true → 自动 uncordon 清标 → Completed` 全链闭环；
+2. **Lease 多副本主备接管**：`replicas: 2` 热备 + `auth can-i` 命名空间权限正反证 + 驱逐途中删主（~2s 优雅让权）与内核 `SIGKILL` 硬杀（~15s 租约过期，同名重建容器生成新 UUID 不误认旧锁）双路径切主且零重复驱逐；
+3. **节点池并发预算**：`configmaps` 权限正反证 + `maxConcurrent=1` 同池双申请并发拦截（Plan A 抢槽封锁、Plan B 阻塞零标记）+ Plan A 归还释槽后 Plan B 自动唤醒接管并归还收口。
 
-先保存申请与日志，再停止所有相关协调进程。本地进程用 Ctrl+C，Pod 控制器用：
+演练结束后缩容停止控制器、删除测试 `MaintenancePlan` 与临时池预算对象即可恢复干净基线：
 
 ~~~powershell
 kubectl --context $ctx -n $ns scale deployment/maintenance-controller --replicas=0
 kubectl --context $ctx -n $ns wait --for=delete pod -l app=maintenance-controller --timeout=60s
 ~~~
 
-停止进程不自动解封节点。下面要求保留创建时的 $planUid，并确认本地控制器也已退出。未取得 cordon 所有权、申请已删或身份不符时，先人工核对，不仅凭节点名称执行 uncordon。
-
-~~~powershell
-& {
-    function K {
-        $result = kubectl --context $ctx --request-timeout=5s @args
-        if ($LASTEXITCODE -ne 0) { throw "命令失败：$args" }
-        $result
-    }
-    if ([string]::IsNullOrWhiteSpace([string]$planUid)) {
-        throw "缺少创建时记录的申请 UID。"
-    }
-    $controller = K -n $ns get deployment maintenance-controller -o json | ConvertFrom-Json
-    $pods = K -n $ns get pods -l app=maintenance-controller -o json | ConvertFrom-Json
-    if ($controller.spec.replicas -ne 0 -or $pods.items.Count -ne 0) {
-        throw "Pod 控制器尚未完全停止。"
-    }
-    $p = K -n $ns get mplan $plan -o json | ConvertFrom-Json
-    $n = K get node $node -o json | ConvertFrom-Json
-    if ($p.metadata.uid -ne $planUid -or $p.spec.nodeName -ne $node -or
-        -not $p.status.cordonIntent.nodeUID -or
-        $n.metadata.uid -ne $p.status.cordonIntent.nodeUID -or
-        $n.metadata.annotations.'maintenance.studymate.io/cordon-plan-uid' -ne $planUid) {
-        throw "申请、节点身份或所有权不一致，停止归还。"
-    }
-    K uncordon $node
-    K annotate node $node maintenance.studymate.io/cordon-plan-uid-
-    K -n $ns delete mplan $plan
-    K get node $node -o yaml
-}
-~~~
-
-按事先记录恢复本次修改过的业务副本与 PDB，没有修改的不必重设。最终确认：申请已删除、控制器为 0、节点可调度且本申请标记为空、业务就绪与预算符合恢复目标。任何命令失败先检查现场，不盲目重跑整段。
-
 ## 代码导航
 
 | 文件 | 职责 |
 | --- | --- |
-| [main.go](./main.go) | 显式连接模式、Manager 和 Eviction 客户端装配 |
-| [facts.go](./facts.go) | 节点负载、Deployment 身份链和 PDB 事实 |
-| [decide.go](./decide.go) | 预检、动作选择与完成判断 |
-| [reconciler.go](./reconciler.go) | 持久进度、冷却、错误处理和报告 |
-| [cordon.go](./cordon.go) / [evictor.go](./evictor.go) | Node 更新与携 UID 前置的驱逐调用 |
-| [plan_type.go](./plan_type.go) / [CRD](./k8s/maintenance-crd.yaml) | API 类型与持久字段 schema |
-| [cooldown_test.go](./cooldown_test.go) / [drain_test.go](./drain_test.go) | 冷却、完成和恢复回归；fake 不模拟真实 PDB 准入 |
+| [main.go](./main.go) | 连接模式校验、Lease `LeaderElection` 参数与 `APIReader` / Eviction 客户端装配 |
+| [plan_type.go](./plan_type.go) / [CRD](./k8s/maintenance-crd.yaml) | `MaintenancePlan` API 类型（含 `poolName`、`maintenanceCompleted`、`uncordonIntent`）与状态 schema |
+| [facts.go](./facts.go) | 节点、负载归属链（ReplicaSet → Deployment）与 PDB 现场采集 |
+| [decide.go](./decide.go) | 预检、封锁/驱逐动作裁决与受控归还 6 门决策（`DecideReturn`） |
+| [budget.go](./budget.go) | 节点池单一版本化 `ConfigMap` 解析与有界 `resourceVersion` CAS 预留/释放 |
+| [cordon.go](./cordon.go) / [evictor.go](./evictor.go) | 原子封锁/解封清标（`ApplyUncordon`）与携 Pod UID 前置的驱逐调用 |
+| [reconciler.go](./reconciler.go) | 统一调谐编排：池预算准入、持久冷却、崩溃续接与 `ApplyUncordon → ReleasePoolSlot → Completed` 防漏槽收口 |
+| [k8s/rbac-controller.yaml](./k8s/rbac-controller.yaml) / [deployment-controller.yaml](./k8s/deployment-controller.yaml) / [pool-budget-example.yaml](./k8s/pool-budget-example.yaml) | 最小权限 RBAC、双副本热备 Deployment 与池预算示例清单 |
+| [cooldown_test.go](./cooldown_test.go) / [drain_test.go](./drain_test.go) / [uncordon_test.go](./uncordon_test.go) / [leader_election_test.go](./leader_election_test.go) / [pool_budget_test.go](./pool_budget_test.go) | 冷却、疏散、受控归还、主备交接与真实 `409 Conflict` 池并发预算 `-race` 回归测试 |
